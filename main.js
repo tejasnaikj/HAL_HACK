@@ -522,6 +522,89 @@ const hudGlassStyle = {
   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
 };
 
+// --- Responsive HUD helper styles ---
+const hudStyleTag = document.createElement('style');
+hudStyleTag.textContent = `
+  .hal-header {
+    box-sizing: border-box;
+    position: fixed;
+    top: 20px;
+    left: 430px;
+    right: 36px;
+    z-index: 20;
+    padding: 14px 18px;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .hal-graph {
+    box-sizing: border-box;
+    position: fixed;
+    left: 20px;
+    top: 20px;
+    width: 390px;
+    z-index: 15;
+  }
+  @media (max-width: 1024px) {
+    .hal-header {
+      left: 20px;
+      right: 20px;
+    }
+    .hal-graph {
+      top: 174px;
+    }
+  }
+`;
+document.head.appendChild(hudStyleTag);
+
+// --- Top Header / Project Overview Card ---
+const headerPanel = document.createElement('header');
+headerPanel.className = 'hal-header';
+Object.assign(headerPanel.style, hudGlassStyle, {
+  fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+});
+headerPanel.innerHTML = `
+  <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+    <div>
+      <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+        <span style="font-family:ui-monospace,monospace; font-size:10.5px; font-weight:700; letter-spacing:0.12em; color:#38bdf8; text-transform:uppercase; padding:2px 8px; border-radius:999px; background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.28);">
+          HAL_HACK · 3D Digital Twin
+        </span>
+        <span style="font-family:ui-monospace,monospace; font-size:11px; color:#94a3b8;">
+          Helicopter Propulsion Metering
+        </span>
+      </div>
+      <h1 style="margin:0; font-size:18px; font-weight:700; letter-spacing:-0.01em; color:#f8fafc;">
+        Bendix RSA Fuel Injection System Simulation
+      </h1>
+    </div>
+    <button id="hal-toggle-guide" type="button" style="font-family:ui-monospace,monospace; font-size:11px; color:#94a3b8; background:rgba(255,255,255,0.04); border:1px solid rgba(148,163,184,0.22); border-radius:999px; padding:4px 10px; cursor:pointer;">
+      Hide Details
+    </button>
+  </div>
+  <div id="hal-header-details" style="margin-top:8px;">
+    <p style="margin:0 0 10px 0; font-size:12.5px; line-height:1.45; color:#94a3b8;">
+      Interactive simulation of airflow, venturi impact pressure, and fuel metering across ground idle to cruise. Click <strong style="color:#e2e8f0;">Engine ON</strong>, drag <strong style="color:#fb923c;">Throttle</strong> &amp; <strong style="color:#2dd4bf;">Mixture</strong> levers, and drag the viewport to orbit.
+    </p>
+    <div style="display:flex; flex-wrap:wrap; gap:8px 14px; font-family:ui-monospace,monospace; font-size:11px; color:#cbd5e1; border-top:1px solid rgba(148,163,184,0.14); padding-top:8px;">
+      <span style="display:inline-flex; align-items:center; gap:6px;"><span style="width:8px;height:8px;border-radius:999px;background:#a78bfa;"></span>Tank Inlet</span>
+      <span style="display:inline-flex; align-items:center; gap:6px;"><span style="width:8px;height:8px;border-radius:999px;background:#38bdf8;"></span>Unmetered Fuel</span>
+      <span style="display:inline-flex; align-items:center; gap:6px;"><span style="width:8px;height:8px;border-radius:999px;background:#fb7185;"></span>Metered Fuel</span>
+      <span style="display:inline-flex; align-items:center; gap:6px;"><span style="width:8px;height:8px;border-radius:999px;background:#2dd4bf;"></span>Impact Air</span>
+      <span style="display:inline-flex; align-items:center; gap:6px;"><span style="width:8px;height:8px;border-radius:999px;background:#fb923c;"></span>Fuel Outlet</span>
+    </div>
+  </div>
+`;
+document.body.appendChild(headerPanel);
+
+const toggleGuideBtn = document.getElementById('hal-toggle-guide');
+const headerDetails = document.getElementById('hal-header-details');
+if (toggleGuideBtn && headerDetails) {
+  toggleGuideBtn.addEventListener('click', () => {
+    const collapsed = headerDetails.style.display === 'none';
+    headerDetails.style.display = collapsed ? 'block' : 'none';
+    toggleGuideBtn.textContent = collapsed ? 'Hide Details' : 'Show Details';
+  });
+}
+
 // --- Container for Both Sliders ---
 const controlPanel = document.createElement('div');
 controlPanel.style.position = 'fixed';
@@ -670,17 +753,14 @@ const chamberVariables = {
 
 // --- Graph Panel ---
 const graphPanel = document.createElement('div');
-graphPanel.style.position = 'fixed';
-graphPanel.style.left = '20px';
-graphPanel.style.top = '20px';
-graphPanel.style.width = '390px';
+graphPanel.className = 'hal-graph';
 graphPanel.style.padding = '14px 16px';
 Object.assign(graphPanel.style, hudGlassStyle);
 document.body.appendChild(graphPanel);
 
 // Create canvas for the graph
 const canvas = document.createElement('canvas');
-canvas.width = 358;
+canvas.width = 356;
 canvas.height = 224;
 canvas.style.background = 'rgba(7, 11, 20, 0.85)';
 canvas.style.border = '1px solid rgba(148, 163, 184, 0.16)';
@@ -808,13 +888,14 @@ function updateGraph() {
 
 
 const chamberPanel = document.createElement('div');
+chamberPanel.style.boxSizing = 'border-box';
 chamberPanel.style.position = 'fixed';
 chamberPanel.style.left = '20px';
 chamberPanel.style.bottom = '20px';
-chamberPanel.style.width = '310px';
-chamberPanel.style.padding = '16px 18px';
-chamberPanel.style.fontSize = '13px';
-chamberPanel.style.lineHeight = '1.65';
+chamberPanel.style.width = '300px';
+chamberPanel.style.padding = '14px 16px';
+chamberPanel.style.fontSize = '12.5px';
+chamberPanel.style.lineHeight = '1.6';
 Object.assign(chamberPanel.style, hudGlassStyle);
 document.body.appendChild(chamberPanel);
 
