@@ -751,39 +751,108 @@ const chamberVariables = {
   velocity: 0,
 };
 
-// --- Graph Panel ---
+// --- Graph Panel (Multi-Mode Aerospace Telemetry) ---
 const graphPanel = document.createElement('div');
 graphPanel.className = 'hal-graph';
 graphPanel.style.padding = '14px 16px';
 Object.assign(graphPanel.style, hudGlassStyle);
 document.body.appendChild(graphPanel);
 
-// Create canvas for the graph
+const graphTopRow = document.createElement('div');
+graphTopRow.style.display = 'flex';
+graphTopRow.style.alignItems = 'center';
+graphTopRow.style.justifyContent = 'space-between';
+graphTopRow.style.gap = '8px';
+graphTopRow.style.marginBottom = '10px';
+graphPanel.appendChild(graphTopRow);
+
+const graphTitle = document.createElement('div');
+graphTitle.textContent = 'METERING TELEMETRY';
+graphTitle.style.fontWeight = '700';
+graphTitle.style.fontSize = '11.5px';
+graphTitle.style.letterSpacing = '0.1em';
+graphTitle.style.color = '#38bdf8';
+graphTopRow.appendChild(graphTitle);
+
+const graphModes = [
+  { id: 'fuel_air', label: 'Fuel & Air' },
+  { id: 'pressure', label: 'Chamber ΔP' },
+  { id: 'flight', label: 'Flight' },
+];
+let activeGraphMode = 'fuel_air';
+
+const modeBar = document.createElement('div');
+modeBar.style.display = 'flex';
+modeBar.style.gap = '4px';
+modeBar.style.background = 'rgba(7, 11, 20, 0.75)';
+modeBar.style.padding = '3px';
+modeBar.style.borderRadius = '999px';
+modeBar.style.border = '1px solid rgba(148, 163, 184, 0.16)';
+graphTopRow.appendChild(modeBar);
+
+const modeButtons = {};
+graphModes.forEach((m) => {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = m.label;
+  btn.style.fontFamily = 'inherit';
+  btn.style.fontSize = '10px';
+  btn.style.fontWeight = '600';
+  btn.style.padding = '3px 8px';
+  btn.style.borderRadius = '999px';
+  btn.style.border = 'none';
+  btn.style.cursor = 'pointer';
+  btn.style.transition = 'all 0.15s ease';
+  btn.addEventListener('click', () => {
+    activeGraphMode = m.id;
+    syncModeButtons();
+    renderGraph();
+  });
+  modeButtons[m.id] = btn;
+  modeBar.appendChild(btn);
+});
+
+function syncModeButtons() {
+  graphModes.forEach((m) => {
+    const active = m.id === activeGraphMode;
+    modeButtons[m.id].style.background = active ? '#38bdf8' : 'transparent';
+    modeButtons[m.id].style.color = active ? '#06121f' : '#94a3b8';
+  });
+}
+syncModeButtons();
+
+const graphReadout = document.createElement('div');
+graphReadout.style.display = 'flex';
+graphReadout.style.justifyContent = 'space-between';
+graphReadout.style.alignItems = 'center';
+graphReadout.style.gap = '8px';
+graphReadout.style.marginBottom = '8px';
+graphReadout.style.fontSize = '11px';
+graphReadout.style.color = '#cbd5e1';
+graphPanel.appendChild(graphReadout);
+
+// Create crisp HiDPI canvas for the telemetry chart
 const canvas = document.createElement('canvas');
-canvas.width = 356;
-canvas.height = 224;
-canvas.style.background = 'rgba(7, 11, 20, 0.85)';
+const canvasCssW = 356;
+const canvasCssH = 200;
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+canvas.width = canvasCssW * dpr;
+canvas.height = canvasCssH * dpr;
+canvas.style.width = `${canvasCssW}px`;
+canvas.style.height = `${canvasCssH}px`;
+canvas.style.background = 'rgba(7, 11, 20, 0.88)';
 canvas.style.border = '1px solid rgba(148, 163, 184, 0.16)';
 canvas.style.borderRadius = '10px';
 canvas.style.display = 'block';
 graphPanel.appendChild(canvas);
 
 const ctx = canvas.getContext('2d');
+ctx.scale(dpr, dpr);
 
-// Graph title
-const graphTitle = document.createElement('div');
-graphTitle.textContent = 'IMPACT PRESSURE VS HEIGHT';
-graphTitle.style.textAlign = 'left';
-graphTitle.style.fontWeight = '700';
-graphTitle.style.fontSize = '12px';
-graphTitle.style.letterSpacing = '0.1em';
-graphTitle.style.color = '#38bdf8';
-graphTitle.style.marginBottom = '10px';
-graphPanel.insertBefore(graphTitle, canvas);
-
-// Data storage for the graph
+// Rolling 15s telemetry buffer (~120 samples at 125ms)
 let graphData = [];
-const maxDataPoints = 100;
+const maxDataPoints = 120;
+let lastSampleMs = 0;
 
 function getFlightPhase(height, velocity) {
   if (height === 0) return 'Ground Idle';
@@ -793,98 +862,206 @@ function getFlightPhase(height, velocity) {
   return 'Cruise';
 }
 
-// Function to get impact pressure from Chamber B
-function calculateImpactPressure(height, velocity) {
-  return chamberVariables.chamberB;
-}
-
 function updateGraph() {
-  const impactPressure = calculateImpactPressure(chamberVariables.height, chamberVariables.velocity);
-
-  graphData.push({
-    height: chamberVariables.height,
-    pressure: impactPressure
-  });
-
-  // Keep only the last maxDataPoints
-  if (graphData.length > maxDataPoints) {
-    graphData.shift();
-  }
-
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  if (graphData.length < 2) return;
-  const heights = graphData.map(d => d.height);
-  const pressures = graphData.map(d => d.pressure);
-
-  const minHeight = Math.min(...heights);
-  const maxHeight = Math.max(...heights);
-  const minPressure = Math.min(...pressures);
-  const maxPressure = Math.max(...pressures);
-
-  const heightRange = maxHeight - minHeight || 1;
-  const pressureRange = maxPressure - minPressure || 1;
-
-  // Draw grid lines
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 10; i++) {
-    const x = (canvas.width / 10) * i;
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, canvas.height);
-    ctx.stroke();
-
-    const y = (canvas.height / 10) * i;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(canvas.width, y);
-    ctx.stroke();
-  }
-
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = '11px ui-monospace, monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText('Time →', canvas.width / 2, canvas.height - 8);
-  ctx.save();
-  ctx.translate(14, canvas.height / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.fillText('Impact Pressure (Pa)', 0, 0);
-  ctx.restore();
-  ctx.textAlign = 'left';
-
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2.25;
-  ctx.beginPath();
-
-  for (let i = 0; i < graphData.length; i++) {
-    const x = (i / (graphData.length - 1)) * canvas.width;
-    const y = canvas.height - ((graphData[i].pressure - minPressure) / pressureRange) * canvas.height;
-
-    if (i === 0) {
-      ctx.moveTo(x, y);
-    } else {
-      ctx.lineTo(x, y);
+  const now = performance.now();
+  if (graphData.length === 0 || now - lastSampleMs >= 125) {
+    lastSampleMs = now;
+    graphData.push({
+      fuelFlow: chamberVariables.fuelFlowRate,
+      airFlow: chamberVariables.massAirFlow,
+      pImpact: Number(chamberVariables.chamberB) || 0,
+      pVenturi: Number(chamberVariables.chamberA) || 0,
+      height: chamberVariables.height,
+      velocity: chamberVariables.velocity,
+    });
+    if (graphData.length > maxDataPoints) {
+      graphData.shift();
     }
   }
-  ctx.stroke();
+  renderGraph();
+}
 
-  if (graphData.length > 0) {
-    const lastPoint = graphData[graphData.length - 1];
-    const x = ((graphData.length - 1) / (graphData.length - 1)) * canvas.width;
-    const y = canvas.height - ((lastPoint.pressure - minPressure) / pressureRange) * canvas.height;
+function drawSeries(values, minVal, maxVal, color, fillAlpha, plot) {
+  if (values.length < 2) return;
+  const range = Math.max(maxVal - minVal, 1e-4);
+  const pts = values.map((v, idx) => ({
+    x: plot.left + (idx / (maxDataPoints - 1)) * plot.w,
+    y: plot.top + plot.h - ((v - minVal) / range) * plot.h,
+  }));
+  // Shift points right-aligned to the live edge when buffer isn't full yet
+  const offset = ((maxDataPoints - values.length) / (maxDataPoints - 1)) * plot.w;
+  for (const pt of pts) pt.x += offset;
 
-    ctx.fillStyle = '#fb923c';
+  if (fillAlpha > 0) {
+    const grad = ctx.createLinearGradient(0, plot.top, 0, plot.top + plot.h);
+    grad.addColorStop(0, `${color}${Math.round(fillAlpha * 255).toString(16).padStart(2, '0')}`);
+    grad.addColorStop(1, `${color}00`);
     ctx.beginPath();
-    ctx.arc(x, y, 4.5, 0, 2 * Math.PI);
+    ctx.moveTo(pts[0].x, plot.top + plot.h);
+    for (const pt of pts) ctx.lineTo(pt.x, pt.y);
+    ctx.lineTo(pts[pts.length - 1].x, plot.top + plot.h);
+    ctx.closePath();
+    ctx.fillStyle = grad;
     ctx.fill();
   }
 
-  ctx.fillStyle = '#e2e8f0';
-  ctx.font = '12px ui-monospace, monospace';
-  ctx.fillText(`H: ${chamberVariables.height.toFixed(1)} m`, canvas.width - 115, 20);
-  ctx.fillText(`P: ${chamberVariables.chamberB} kPa`, canvas.width - 115, 38);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  pts.forEach((pt, i) => {
+    if (i === 0) ctx.moveTo(pt.x, pt.y);
+    else ctx.lineTo(pt.x, pt.y);
+  });
+  ctx.stroke();
+
+  const last = pts[pts.length - 1];
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(last.x, last.y, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#070b14';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
 }
+
+function renderGraph() {
+  const W = canvasCssW;
+  const H = canvasCssH;
+  const plot = { left: 44, right: 44, top: 18, bottom: 24, w: W - 88, h: H - 42 };
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Subtle coordinate grid
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = plot.top + (plot.h / 4) * i;
+    ctx.beginPath();
+    ctx.moveTo(plot.left, y);
+    ctx.lineTo(plot.left + plot.w, y);
+    ctx.stroke();
+  }
+  for (let i = 0; i <= 6; i++) {
+    const x = plot.left + (plot.w / 6) * i;
+    ctx.beginPath();
+    ctx.moveTo(x, plot.top);
+    ctx.lineTo(x, plot.top + plot.h);
+    ctx.stroke();
+  }
+
+  // Bottom x-axis baseline & time markers
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+  ctx.beginPath();
+  ctx.moveTo(plot.left, plot.top + plot.h);
+  ctx.lineTo(plot.left + plot.w, plot.top + plot.h);
+  ctx.stroke();
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('-15s', plot.left, H - 7);
+  ctx.textAlign = 'center';
+  ctx.fillText('Rolling Window', plot.left + plot.w / 2, H - 7);
+  ctx.textAlign = 'right';
+  ctx.fillText('Live', plot.left + plot.w, H - 7);
+
+  let leftVals = [];
+  let rightVals = [];
+  let leftColor = '#fb923c';
+  let rightColor = '#2dd4bf';
+  let leftMax = 50;
+  let rightMax = 50;
+  let leftUnit = '';
+  let rightUnit = '';
+
+  if (activeGraphMode === 'fuel_air') {
+    leftVals = graphData.map((d) => d.fuelFlow);
+    rightVals = graphData.map((d) => d.airFlow);
+    leftColor = '#fb923c';
+    rightColor = '#2dd4bf';
+    leftMax = Math.max(40, ...leftVals) * 1.2;
+    rightMax = Math.max(30, ...rightVals) * 1.2;
+    leftUnit = 'kg/s';
+    rightUnit = 'kg/s';
+    const curFuel = chamberVariables.fuelFlowRate.toFixed(1);
+    const curAir = chamberVariables.massAirFlow.toFixed(1);
+    const afr =
+      chamberVariables.fuelFlowRate > 0
+        ? (chamberVariables.massAirFlow / chamberVariables.fuelFlowRate).toFixed(2)
+        : '—';
+    graphReadout.innerHTML = `
+      <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:7px;height:7px;border-radius:999px;background:#fb923c;"></span>Fuel <strong>${curFuel}</strong></span>
+      <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:7px;height:7px;border-radius:999px;background:#2dd4bf;"></span>Air <strong>${curAir}</strong></span>
+      <span style="color:#94a3b8;">A/F <strong style="color:#e2e8f0;">${afr}</strong></span>
+    `;
+  } else if (activeGraphMode === 'pressure') {
+    leftVals = graphData.map((d) => d.pImpact);
+    rightVals = graphData.map((d) => d.pVenturi);
+    leftColor = '#38bdf8';
+    rightColor = '#a78bfa';
+    const sharedPeak = Math.max(25, ...leftVals, ...rightVals) * 1.2;
+    leftMax = sharedPeak;
+    rightMax = sharedPeak;
+    leftUnit = 'kPa';
+    rightUnit = 'kPa';
+    const pB = Number(chamberVariables.chamberB) || 0;
+    const pA = Number(chamberVariables.chamberA) || 0;
+    const dP = Math.max(0, pB - pA).toFixed(2);
+    graphReadout.innerHTML = `
+      <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:7px;height:7px;border-radius:999px;background:#38bdf8;"></span>Impact <strong>${pB.toFixed(1)}</strong></span>
+      <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:7px;height:7px;border-radius:999px;background:#a78bfa;"></span>Venturi <strong>${pA.toFixed(1)}</strong></span>
+      <span style="color:#94a3b8;">ΔP <strong style="color:#e2e8f0;">${dP} kPa</strong></span>
+    `;
+  } else {
+    leftVals = graphData.map((d) => d.height);
+    rightVals = graphData.map((d) => d.velocity);
+    leftColor = '#34d399';
+    rightColor = '#f472b6';
+    leftMax = Math.max(500, ...leftVals) * 1.15;
+    rightMax = Math.max(120, ...rightVals) * 1.2;
+    leftUnit = 'm';
+    rightUnit = 'm/s';
+    graphReadout.innerHTML = `
+      <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:7px;height:7px;border-radius:999px;background:#34d399;"></span>Alt <strong>${chamberVariables.height.toFixed(0)}m</strong></span>
+      <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:7px;height:7px;border-radius:999px;background:#f472b6;"></span>Spd <strong>${chamberVariables.velocity.toFixed(0)}m/s</strong></span>
+      <span style="color:#34d399;"><strong>${getFlightPhase(chamberVariables.height, chamberVariables.velocity)}</strong></span>
+    `;
+  }
+
+  // Axis scale labels
+  ctx.font = '9.5px ui-monospace, monospace';
+  ctx.textAlign = 'right';
+  ctx.fillStyle = leftColor;
+  ctx.fillText(`${Math.round(leftMax)}`, plot.left - 5, plot.top + 8);
+  ctx.fillText(`${Math.round(leftMax / 2)}`, plot.left - 5, plot.top + plot.h / 2 + 3);
+  ctx.fillText(`0 ${leftUnit}`, plot.left - 5, plot.top + plot.h);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = rightColor;
+  ctx.fillText(`${Math.round(rightMax)}`, plot.left + plot.w + 5, plot.top + 8);
+  ctx.fillText(`${Math.round(rightMax / 2)}`, plot.left + plot.w + 5, plot.top + plot.h / 2 + 3);
+  ctx.fillText(`${rightUnit}`, plot.left + plot.w + 5, plot.top + plot.h);
+
+  if (graphData.length < 2) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(
+      engineOn ? 'Collecting telemetry samples...' : 'Click Engine ON to stream telemetry',
+      plot.left + plot.w / 2,
+      plot.top + plot.h / 2
+    );
+    ctx.textAlign = 'left';
+    return;
+  }
+
+  drawSeries(rightVals, 0, rightMax, rightColor, 0.14, plot);
+  drawSeries(leftVals, 0, leftMax, leftColor, 0.24, plot);
+  ctx.textAlign = 'left';
+}
+
+renderGraph();
 
 
 const chamberPanel = document.createElement('div');
@@ -953,8 +1130,15 @@ engineButton.addEventListener('click', () => {
     chamberVariables.totalFuelConsumed = 0;
     chamberVariables.height = 0;
     chamberVariables.velocity = 0;
+    chamberVariables.chamberA = '0';
+    chamberVariables.chamberB = 0;
+    chamberVariables.chamberC = '0';
+    chamberVariables.chamberD = '0';
+    chamberVariables.massAirFlow = 0;
+    chamberVariables.fuelFlowRate = 0;
     graphData = [];
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    lastSampleMs = 0;
+    renderGraph();
     updateChamberPanel();
   }
 });
