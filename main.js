@@ -1,76 +1,376 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-// --- Flow Materials ---
-const flowMaterial = new THREE.ShaderMaterial({
-  uniforms: { time: { value: 0.0 }, flowSpeed: { value: 1.0 } },
-  vertexShader: `
-    varying vec3 vPosition;
-    void main() {
-      vPosition = (modelMatrix * vec4(position, 1.0)).xyz;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+// --- Flow Materials (Aerospace Fluid Telemetry Palette) ---
+function createFlowMaterial(
+  baseHex,
+  pulseHex,
+  { frequency = 10.0, direction = 1.0, side = THREE.DoubleSide } = {}
+) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      time: { value: 0.0 },
+      flowSpeed: { value: 1.0 },
+      baseColor: { value: new THREE.Color(baseHex) },
+      pulseColor: { value: new THREE.Color(pulseHex) },
+      frequency: { value: frequency },
+      direction: { value: direction },
+    },
+    vertexShader: `
+      attribute float aFlowDist;
+      varying float vFlowDist;
+      void main() {
+        vFlowDist = aFlowDist;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float time;
+      uniform float flowSpeed;
+      uniform vec3 baseColor;
+      uniform vec3 pulseColor;
+      uniform float frequency;
+      uniform float direction;
+      varying float vFlowDist;
+      void main() {
+        float phase = vFlowDist * frequency - direction * time * 6.0 * flowSpeed;
+        float wave = sin(phase) * 0.5 + 0.5;
+        float band = smoothstep(0.28, 0.88, wave);
+        vec3 color = mix(baseColor, pulseColor, band);
+        gl_FragColor = vec4(color, 1.0);
+      }
+    `,
+    side,
+    transparent: false,
+  });
+}
+
+// Compute along-pipe distance using BFS ring centerline arc-length (eliminates bend twist)
+// with bridged Dijkstra fallback for multi-segment meshes.
+function computePipeFlowDistances(mesh, seedWorldPos) {
+  mesh.updateWorldMatrix(true, false);
+  const geom = mesh.geometry;
+  const posAttr = geom.attributes.position;
+  const vertCount = posAttr.count;
+  const mat = mesh.matrixWorld;
+
+  const posKeyToNode = new Map();
+  const vertToNode = new Int32Array(vertCount);
+  const nodePositions = [];
+  const tmp = new THREE.Vector3();
+
+  for (let i = 0; i < vertCount; i++) {
+    tmp.fromBufferAttribute(posAttr, i).applyMatrix4(mat);
+    const wp = tmp.clone();
+    const key = `${Math.round(wp.x * 1000)},${Math.round(wp.y * 1000)},${Math.round(wp.z * 1000)}`;
+    let nodeId = posKeyToNode.get(key);
+    if (nodeId === undefined) {
+      nodeId = nodePositions.length;
+      posKeyToNode.set(key, nodeId);
+      nodePositions.push(wp);
     }
-  `,
-  fragmentShader: `
-    uniform float time;
-    uniform float flowSpeed;
-    varying vec3 vPosition;
-    void main() {
-      float flow = sin((vPosition.z * 10.0 + time * 50.0 * flowSpeed)) * 0.5 + 0.5;
-      vec3 color = mix(vec3(1.0, 0.1, 0.1), vec3(1.0, 1.0, 1.0), flow);
-      gl_FragColor = vec4(color, 1.0);
+    vertToNode[i] = nodeId;
+  }
+
+  const nodeCount = nodePositions.length;
+  const adjSet = Array.from({ length: nodeCount }, () => new Set());
+  const edgeCount = new Map();
+
+  const recordTri = (a, b, c) => {
+    const na = vertToNode[a];
+    const nb = vertToNode[b];
+    const nc = vertToNode[c];
+    for (const [u, v] of [[na, nb], [nb, nc], [nc, na]]) {
+      if (u === v) continue;
+      adjSet[u].add(v);
+      adjSet[v].add(u);
+      const ek = u < v ? `${u}:${v}` : `${v}:${u}`;
+      edgeCount.set(ek, (edgeCount.get(ek) || 0) + 1);
     }
-  `,
-  side: THREE.DoubleSide,
-  transparent: false,
+  };
+
+  if (geom.index) {
+    const idx = geom.index;
+    for (let i = 0; i < idx.count; i += 3) {
+      recordTri(idx.getX(i), idx.getX(i + 1), idx.getX(i + 2));
+    }
+  } else {
+    for (let i = 0; i < vertCount; i += 3) {
+      recordTri(i, i + 1, i + 2);
+    }
+  }
+
+  // Identify open boundary vertices (if the pipe has open ends)
+  const boundaryNodes = new Set();
+  for (const [ek, count] of edgeCount.entries()) {
+    if (count === 1) {
+      const [u, v] = ek.split(':').map(Number);
+      boundaryNodes.add(u);
+      boundaryNodes.add(v);
+    }
+  }
+
+  const seedVec = new THREE.Vector3(...seedWorldPos);
+  const seedPool =
+    boundaryNodes.size > 0
+      ? [...boundaryNodes]
+      : Array.from({ length: nodeCount }, (_, i) => i);
+
+  let closest = seedPool[0];
+  let minD = Infinity;
+  for (const u of seedPool) {
+    const d = nodePositions[u].distanceTo(seedVec);
+    if (d < minD) {
+      minD = d;
+      closest = u;
+    }
+  }
+
+  // Seed hop 0 from either the connected boundary loop or symmetric end cap
+  const hop = new Int32Array(nodeCount).fill(-1);
+  const queue = [];
+
+  if (boundaryNodes.size > 0) {
+    const bq = [closest];
+    hop[closest] = 0;
+    queue.push(closest);
+    while (bq.length > 0) {
+      const u = bq.shift();
+      for (const v of adjSet[u]) {
+        const ek = u < v ? `${u}:${v}` : `${v}:${u}`;
+        if (edgeCount.get(ek) === 1 && hop[v] === -1) {
+          hop[v] = 0;
+          bq.push(v);
+          queue.push(v);
+        }
+      }
+    }
+  } else {
+    const capRadius = minD + 0.08;
+    for (let u = 0; u < nodeCount; u++) {
+      if (nodePositions[u].distanceTo(seedVec) <= capRadius) {
+        hop[u] = 0;
+        queue.push(u);
+      }
+    }
+  }
+
+  let head = 0;
+  let maxHop = 0;
+  while (head < queue.length) {
+    const u = queue[head++];
+    if (hop[u] > maxHop) maxHop = hop[u];
+    for (const v of adjSet[u]) {
+      if (hop[v] === -1) {
+        hop[v] = hop[u] + 1;
+        queue.push(v);
+      }
+    }
+  }
+
+  const outDist = new Float64Array(nodeCount);
+
+  if (queue.length >= nodeCount * 0.85) {
+    // Single-tube mesh: compute ring centroids and exact centerline arc length
+    const rings = Array.from({ length: maxHop + 1 }, () => []);
+    for (let u = 0; u < nodeCount; u++) {
+      if (hop[u] >= 0) rings[hop[u]].push(nodePositions[u]);
+    }
+
+    const centroids = rings.map((pts) => {
+      const c = new THREE.Vector3();
+      for (const p of pts) c.add(p);
+      if (pts.length > 0) c.divideScalar(pts.length);
+      return c;
+    });
+
+    const arcLen = new Float64Array(maxHop + 1);
+    for (let k = 1; k <= maxHop; k++) {
+      arcLen[k] = arcLen[k - 1] + centroids[k].distanceTo(centroids[k - 1]);
+    }
+
+    for (let u = 0; u < nodeCount; u++) {
+      if (hop[u] >= 0) {
+        outDist[u] = arcLen[hop[u]];
+      } else {
+        // Assign small unvisited branch/cap vertices from nearest visited node
+        let bestDist = arcLen[maxHop];
+        let bestGap = Infinity;
+        for (const v of queue) {
+          const g = nodePositions[u].distanceTo(nodePositions[v]);
+          if (g < bestGap) {
+            bestGap = g;
+            bestDist = arcLen[hop[v]] + g;
+          }
+        }
+        outDist[u] = bestDist;
+      }
+    }
+  } else {
+    // Multi-island segmented mesh: bridge components and run weighted Dijkstra
+    const adjWeighted = Array.from({ length: nodeCount }, (_, u) =>
+      [...adjSet[u]].map((v) => [v, nodePositions[u].distanceTo(nodePositions[v])])
+    );
+
+    const visitedComp = new Uint8Array(nodeCount);
+    const markComponent = (start) => {
+      const stack = [start];
+      visitedComp[start] = 1;
+      while (stack.length > 0) {
+        const u = stack.pop();
+        for (const [v] of adjWeighted[u]) {
+          if (!visitedComp[v]) {
+            visitedComp[v] = 1;
+            stack.push(v);
+          }
+        }
+      }
+    };
+    markComponent(closest);
+
+    while (true) {
+      let bestU = -1;
+      let bestV = -1;
+      let bestGap = Infinity;
+      for (let u = 0; u < nodeCount; u++) {
+        if (!visitedComp[u]) continue;
+        for (let v = 0; v < nodeCount; v++) {
+          if (visitedComp[v]) continue;
+          const g = nodePositions[u].distanceTo(nodePositions[v]);
+          if (g < bestGap) {
+            bestGap = g;
+            bestU = u;
+            bestV = v;
+          }
+        }
+      }
+      if (bestU === -1) break;
+      adjWeighted[bestU].push([bestV, bestGap]);
+      adjWeighted[bestV].push([bestU, bestGap]);
+      markComponent(bestV);
+    }
+
+    outDist.fill(Infinity);
+    const heap = [];
+    const pushHeap = (node, d) => {
+      heap.push([d, node]);
+      let idx = heap.length - 1;
+      while (idx > 0) {
+        const p = (idx - 1) >> 1;
+        if (heap[p][0] <= heap[idx][0]) break;
+        [heap[p], heap[idx]] = [heap[idx], heap[p]];
+        idx = p;
+      }
+    };
+    const popHeap = () => {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length > 0) {
+        heap[0] = last;
+        let idx = 0;
+        const n = heap.length;
+        while (true) {
+          let s = idx;
+          const l = 2 * idx + 1;
+          const r = 2 * idx + 2;
+          if (l < n && heap[l][0] < heap[s][0]) s = l;
+          if (r < n && heap[r][0] < heap[s][0]) s = r;
+          if (s === idx) break;
+          [heap[idx], heap[s]] = [heap[s], heap[idx]];
+          idx = s;
+        }
+      }
+      return top;
+    };
+
+    for (let u = 0; u < nodeCount; u++) {
+      if (hop[u] === 0) {
+        outDist[u] = 0;
+        pushHeap(u, 0);
+      }
+    }
+
+    while (heap.length > 0) {
+      const [d, u] = popHeap();
+      if (d > outDist[u]) continue;
+      for (const [v, w] of adjWeighted[u]) {
+        const nd = d + w;
+        if (nd < outDist[v]) {
+          outDist[v] = nd;
+          pushHeap(v, nd);
+        }
+      }
+    }
+  }
+
+  const flowDistAttr = new Float32Array(vertCount);
+  for (let i = 0; i < vertCount; i++) {
+    flowDistAttr[i] = outDist[vertToNode[i]];
+  }
+  geom.setAttribute('aFlowDist', new THREE.BufferAttribute(flowDistAttr, 1));
+}
+
+const flowMaterial = createFlowMaterial(0x7c1d2e, 0xfb923c, {
+  frequency: 10.0,
+  direction: 1.0,
+  side: THREE.FrontSide,
+});
+const flowMaterial1 = createFlowMaterial(0x0c4a6e, 0x38bdf8, {
+  frequency: 10.0,
+  direction: 1.0,
+});
+const flowMaterial2 = createFlowMaterial(0x881337, 0xfb7185, {
+  frequency: 10.0,
+  direction: 1.0,
+});
+const flowMaterial3 = createFlowMaterial(0x312e81, 0xa78bfa, {
+  frequency: 10.0,
+  direction: 1.0,
+});
+const flowMaterial4 = createFlowMaterial(0x134e4a, 0x2dd4bf, {
+  frequency: 10.0,
+  direction: 1.0,
 });
 
-const flowMaterial1 = flowMaterial.clone();
-flowMaterial1.fragmentShader = flowMaterial1.fragmentShader.replace('+ time * 50.0 * flowSpeed', '- time * 50.0 * flowSpeed');
-flowMaterial1.fragmentShader = flowMaterial1.fragmentShader.replace('mix(vec3(1.0, 0.1, 0.1), vec3(1.0, 1.0, 1.0), flow)', 'mix(vec3(0.1, 0.6, 1.0), vec3(0.8, 1.0, 1.0), flow)');
-
-const flowMaterial2 = flowMaterial.clone();
-flowMaterial2.fragmentShader = flowMaterial2.fragmentShader.replace('+ time * 50.0 * flowSpeed', '- time * 50.0 * flowSpeed');
-
-const flowMaterial3 = flowMaterial1.clone();
-flowMaterial3.fragmentShader = flowMaterial3.fragmentShader.replace('mix(vec3(0.1, 0.6, 1.0), vec3(0.8, 1.0, 1.0), flow)', 'mix(vec3(0.5, 0.1, 0.8), vec3(1.0, 1.0, 1.0), flow)');
-
-const flowMaterial4 = flowMaterial1.clone();
-flowMaterial4.fragmentShader = flowMaterial4.fragmentShader.replace('mix(vec3(0.1, 0.6, 1.0), vec3(0.8, 1.0, 1.0), flow)', 'mix(vec3(0.8, 0.6, 0.8), vec3(1.0, 1.0, 1.0), flow)');
-
-// --- Scene Setup ---
+// --- Scene Setup (Deep Aerospace Slate) ---
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xb3e0ff);
+scene.background = new THREE.Color(0x0b111e);
 
 const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
 camera.position.set(5, 5, 10);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.1;
+renderer.toneMappingExposure = 1.08;
 document.body.appendChild(renderer.domElement);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.72;
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 
-// --- Lights ---
-const lightGroup = new THREE.Group();
-const numLights = 16;
-const radius = 10;
-for (let i = 0; i < numLights; i++) {
-  const angle = (i / numLights) * Math.PI * 2;
-  const light = new THREE.PointLight(0xffffff, 0.6);
-  light.position.set(Math.cos(angle) * radius, 5, Math.sin(angle) * radius);
-  lightGroup.add(light);
-}
-scene.add(lightGroup);
-scene.add(new THREE.AmbientLight(0xffffff, 0.5));
-const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
-dirLight.position.set(10, 10, 10);
-scene.add(dirLight);
+// --- Studio Three-Point Lights ---
+const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.85);
+scene.add(hemiLight);
+
+const keyLight = new THREE.DirectionalLight(0xfff4e6, 1.35);
+keyLight.position.set(12, 16, 10);
+scene.add(keyLight);
+
+const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.85);
+rimLight.position.set(-14, 8, -14);
+scene.add(rimLight);
+
+const fillLight = new THREE.DirectionalLight(0xc7d2fe, 0.55);
+fillLight.position.set(-6, -8, 12);
+scene.add(fillLight);
 
 // --- Variables ---
 const raycaster = new THREE.Raycaster();
@@ -109,6 +409,34 @@ const loader = new GLTFLoader();
 loader.load('/Main_model.glb', (gltf) => {
   gltf.scene.traverse((child) => {
     if (child.isMesh) {
+      child.material = child.material.clone();
+      const matName = child.material.name || '';
+      if (matName === 'outer') {
+        child.material.color.setHex(0x64748b);
+        child.material.metalness = 0.68;
+        child.material.roughness = 0.34;
+      } else if (matName === 'lever') {
+        child.material.color.setHex(0xf59e0b);
+        child.material.metalness = 0.72;
+        child.material.roughness = 0.28;
+      } else if (matName === 'cham') {
+        child.material.color.setHex(0xd97706);
+        child.material.metalness = 0.35;
+        child.material.roughness = 0.42;
+      } else if (matName === 'Material.002') {
+        child.material.color.setHex(0x3b82f6);
+        child.material.metalness = 0.35;
+        child.material.roughness = 0.35;
+      } else if (matName === 'Material.003') {
+        child.material.color.setHex(0x10b981);
+        child.material.metalness = 0.4;
+        child.material.roughness = 0.35;
+      } else if (matName === 'Material.004') {
+        child.material.color.setHex(0xe2e8f0);
+        child.material.metalness = 0.85;
+        child.material.roughness = 0.2;
+      }
+
       child.material.side = THREE.DoubleSide;
       child.castShadow = true;
       child.receiveShadow = true;
@@ -133,15 +461,39 @@ loader.load('/Main_model.glb', (gltf) => {
     }
   });
 
-  // Apply flow materials
-  if (outletPipeMesh) outletPipeMesh.material = flowMaterial.clone();
-  if (pipe1Mesh) pipe1Mesh.material = flowMaterial1.clone();
-  if (pipe3Mesh) pipe3Mesh.material = flowMaterial2.clone();
-  if (pipe3Mesh_1) pipe3Mesh_1.material = flowMaterial2.clone();
-  if (pipe1Mesh_1) pipe1Mesh_1.material = flowMaterial1.clone();
-  if (inletMesh) inletMesh.material = flowMaterial3.clone();
-  if (pipe2Mesh) pipe2Mesh.material = flowMaterial4.clone();
-  if (pipe4Mesh) pipe4Mesh.material = flowMaterial4.clone();
+  // Apply geodesic flow distances & flow materials along each pipe path
+  if (outletPipeMesh) {
+    computePipeFlowDistances(outletPipeMesh, [-3.20, 1.77, -32.02]);
+    outletPipeMesh.material = flowMaterial.clone();
+  }
+  if (pipe1Mesh) {
+    computePipeFlowDistances(pipe1Mesh, [2.06, 2.50, -34.37]);
+    pipe1Mesh.material = flowMaterial1.clone();
+  }
+  if (pipe1Mesh_1) {
+    computePipeFlowDistances(pipe1Mesh_1, [1.98, 2.70, -34.76]);
+    pipe1Mesh_1.material = flowMaterial1.clone();
+  }
+  if (pipe3Mesh) {
+    computePipeFlowDistances(pipe3Mesh, [2.37, 2.70, -34.03]);
+    pipe3Mesh.material = flowMaterial2.clone();
+  }
+  if (pipe3Mesh_1) {
+    computePipeFlowDistances(pipe3Mesh_1, [2.37, 2.64, -33.69]);
+    pipe3Mesh_1.material = flowMaterial2.clone();
+  }
+  if (inletMesh) {
+    computePipeFlowDistances(inletMesh, [2.56, 9.15, -41.37]);
+    inletMesh.material = flowMaterial3.clone();
+  }
+  if (pipe2Mesh) {
+    computePipeFlowDistances(pipe2Mesh, [-0.67, 3.35, -31.77]);
+    pipe2Mesh.material = flowMaterial4.clone();
+  }
+  if (pipe4Mesh) {
+    computePipeFlowDistances(pipe4Mesh, [-1.22, 0.02, -31.92]);
+    pipe4Mesh.material = flowMaterial4.clone();
+  }
 
   scene.add(gltf.scene);
 
@@ -158,22 +510,36 @@ loader.load('/Main_model.glb', (gltf) => {
   console.error('Error loading model:', err);
 });
 
+// --- Shared Glass HUD Style ---
+const hudGlassStyle = {
+  background: 'rgba(13, 19, 34, 0.78)',
+  backdropFilter: 'blur(14px)',
+  WebkitBackdropFilter: 'blur(14px)',
+  border: '1px solid rgba(148, 163, 184, 0.22)',
+  boxShadow: '0 20px 50px -15px rgba(0, 0, 0, 0.75)',
+  borderRadius: '16px',
+  color: '#e2e8f0',
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+};
+
 // --- Container for Both Sliders ---
 const controlPanel = document.createElement('div');
 controlPanel.style.position = 'fixed';
-controlPanel.style.bottom = '250px';
-controlPanel.style.right = '50px';
+controlPanel.style.bottom = '110px';
+controlPanel.style.right = '36px';
 controlPanel.style.display = 'flex';
-controlPanel.style.gap = '20px';
+controlPanel.style.gap = '18px';
+controlPanel.style.padding = '18px 20px 72px';
+Object.assign(controlPanel.style, hudGlassStyle);
 document.body.appendChild(controlPanel);
 
 // --- Throttle Container ---
 const throttleContainer = document.createElement('div');
-throttleContainer.style.width = '60px';
+throttleContainer.style.width = '64px';
 throttleContainer.style.height = '240px';
-throttleContainer.style.border = '2px solid #444';
-throttleContainer.style.background = '#222';
-throttleContainer.style.borderRadius = '10px';
+throttleContainer.style.border = '1px solid rgba(148, 163, 184, 0.2)';
+throttleContainer.style.background = 'linear-gradient(180deg, rgba(15, 23, 42, 0.95), rgba(30, 41, 59, 0.7))';
+throttleContainer.style.borderRadius = '12px';
 throttleContainer.style.position = 'relative';
 throttleContainer.style.display = 'flex';
 throttleContainer.style.flexDirection = 'column';
@@ -183,10 +549,12 @@ controlPanel.appendChild(throttleContainer);
 
 // --- Throttle Handle ---
 const throttleHandle = document.createElement('div');
-throttleHandle.style.width = '20px';
-throttleHandle.style.height = '30px';
-throttleHandle.style.background = '#ff3333';
-throttleHandle.style.borderRadius = '4px';
+throttleHandle.style.width = '34px';
+throttleHandle.style.height = '26px';
+throttleHandle.style.background = 'linear-gradient(135deg, #fb923c, #ea580c)';
+throttleHandle.style.border = '1px solid rgba(255, 255, 255, 0.35)';
+throttleHandle.style.boxShadow = '0 4px 14px rgba(251, 146, 60, 0.45)';
+throttleHandle.style.borderRadius = '7px';
 throttleHandle.style.position = 'absolute';
 throttleHandle.style.top = '170px';
 throttleHandle.style.cursor = 'grab';
@@ -195,32 +563,34 @@ throttleContainer.appendChild(throttleHandle);
 // --- Throttle % Label ---
 const throttleLabel = document.createElement('div');
 throttleLabel.textContent = '10%';
-throttleLabel.style.color = '#fff';
+throttleLabel.style.color = '#f8fafc';
+throttleLabel.style.fontWeight = '600';
 throttleLabel.style.textAlign = 'center';
 throttleLabel.style.position = 'absolute';
-throttleLabel.style.top = '210px';
+throttleLabel.style.top = '204px';
 throttleLabel.style.width = '100%';
-throttleLabel.style.fontSize = '14px';
+throttleLabel.style.fontSize = '13px';
 throttleContainer.appendChild(throttleLabel);
 
 // --- Throttle Name Label ---
 const throttleName = document.createElement('div');
 throttleName.textContent = 'Throttle';
-throttleName.style.color = '#ccc';
+throttleName.style.color = '#94a3b8';
 throttleName.style.textAlign = 'center';
 throttleName.style.position = 'absolute';
-throttleName.style.top = '225px';
+throttleName.style.top = '221px';
 throttleName.style.width = '100%';
-throttleName.style.fontSize = '13px';
+throttleName.style.fontSize = '11px';
+throttleName.style.letterSpacing = '0.04em';
 throttleContainer.appendChild(throttleName);
 
 // --- Mixture Container ---
 const mixtureContainer = document.createElement('div');
-mixtureContainer.style.width = '60px';
+mixtureContainer.style.width = '64px';
 mixtureContainer.style.height = '240px';
-mixtureContainer.style.border = '2px solid #444';
-mixtureContainer.style.background = '#222';
-mixtureContainer.style.borderRadius = '10px';
+mixtureContainer.style.border = '1px solid rgba(148, 163, 184, 0.2)';
+mixtureContainer.style.background = 'linear-gradient(180deg, rgba(15, 23, 42, 0.95), rgba(30, 41, 59, 0.7))';
+mixtureContainer.style.borderRadius = '12px';
 mixtureContainer.style.position = 'relative';
 mixtureContainer.style.display = 'flex';
 mixtureContainer.style.flexDirection = 'column';
@@ -230,10 +600,12 @@ controlPanel.appendChild(mixtureContainer);
 
 // --- Mixture Handle ---
 const mixtureHandle = document.createElement('div');
-mixtureHandle.style.width = '20px';
-mixtureHandle.style.height = '30px';
-mixtureHandle.style.background = '#33cc33';
-mixtureHandle.style.borderRadius = '4px';
+mixtureHandle.style.width = '34px';
+mixtureHandle.style.height = '26px';
+mixtureHandle.style.background = 'linear-gradient(135deg, #2dd4bf, #0d9488)';
+mixtureHandle.style.border = '1px solid rgba(255, 255, 255, 0.35)';
+mixtureHandle.style.boxShadow = '0 4px 14px rgba(45, 212, 191, 0.45)';
+mixtureHandle.style.borderRadius = '7px';
 mixtureHandle.style.position = 'absolute';
 mixtureHandle.style.top = '170px';
 mixtureHandle.style.cursor = 'grab';
@@ -242,40 +614,45 @@ mixtureContainer.appendChild(mixtureHandle);
 // --- Mixture % Label ---
 const mixtureLabel = document.createElement('div');
 mixtureLabel.textContent = '10%';
-mixtureLabel.style.color = '#fff';
+mixtureLabel.style.color = '#f8fafc';
+mixtureLabel.style.fontWeight = '600';
 mixtureLabel.style.textAlign = 'center';
 mixtureLabel.style.position = 'absolute';
-mixtureLabel.style.top = '210px';
+mixtureLabel.style.top = '204px';
 mixtureLabel.style.width = '100%';
-mixtureLabel.style.fontSize = '14px';
+mixtureLabel.style.fontSize = '13px';
 mixtureContainer.appendChild(mixtureLabel);
 
 // --- Mixture Name Label ---
 const mixtureName = document.createElement('div');
 mixtureName.textContent = 'Mixture';
-mixtureName.style.color = '#ccc';
+mixtureName.style.color = '#94a3b8';
 mixtureName.style.textAlign = 'center';
 mixtureName.style.position = 'absolute';
-mixtureName.style.top = '225px';
+mixtureName.style.top = '221px';
 mixtureName.style.width = '100%';
-mixtureName.style.fontSize = '13px';
+mixtureName.style.fontSize = '11px';
+mixtureName.style.letterSpacing = '0.04em';
 mixtureContainer.appendChild(mixtureName);
 
 // --- Engine Toggle Button ---
 const engineButton = document.createElement('button');
 engineButton.textContent = 'Engine OFF';
-engineButton.style.marginTop = '20px';
-engineButton.style.padding = '8px 16px';
-engineButton.style.border = 'none';
-engineButton.style.borderRadius = '6px';
-engineButton.style.background = '#444';
-engineButton.style.color = '#fff';
+engineButton.style.padding = '10px 18px';
+engineButton.style.width = 'calc(100% - 40px)';
+engineButton.style.border = '1px solid rgba(148, 163, 184, 0.28)';
+engineButton.style.borderRadius = '999px';
+engineButton.style.background = '#1e293b';
+engineButton.style.color = '#e2e8f0';
 engineButton.style.cursor = 'pointer';
-engineButton.style.fontSize = '14px';
+engineButton.style.fontSize = '13px';
+engineButton.style.fontWeight = '600';
+engineButton.style.letterSpacing = '0.04em';
+engineButton.style.fontFamily = 'inherit';
+engineButton.style.transition = 'all 0.2s ease';
 engineButton.style.position = 'absolute';
-engineButton.style.bottom = '-60px';
-engineButton.style.left = '50%';
-engineButton.style.transform = 'translateX(-50%)';
+engineButton.style.bottom = '18px';
+engineButton.style.left = '20px';
 controlPanel.appendChild(engineButton);
 
 const chamberVariables = {
@@ -296,32 +673,31 @@ const graphPanel = document.createElement('div');
 graphPanel.style.position = 'fixed';
 graphPanel.style.left = '20px';
 graphPanel.style.top = '20px';
-graphPanel.style.width = '400px';
-graphPanel.style.height = '300px';
-graphPanel.style.background = '#111';
-graphPanel.style.border = '2px solid #555';
-graphPanel.style.borderRadius = '10px';
-graphPanel.style.padding = '10px';
-graphPanel.style.color = '#fff';
-graphPanel.style.fontFamily = 'monospace';
+graphPanel.style.width = '390px';
+graphPanel.style.padding = '14px 16px';
+Object.assign(graphPanel.style, hudGlassStyle);
 document.body.appendChild(graphPanel);
 
 // Create canvas for the graph
 const canvas = document.createElement('canvas');
-canvas.width = 380;
-canvas.height = 250;
-canvas.style.background = '#222';
-canvas.style.border = '1px solid #666';
+canvas.width = 358;
+canvas.height = 224;
+canvas.style.background = 'rgba(7, 11, 20, 0.85)';
+canvas.style.border = '1px solid rgba(148, 163, 184, 0.16)';
+canvas.style.borderRadius = '10px';
+canvas.style.display = 'block';
 graphPanel.appendChild(canvas);
 
 const ctx = canvas.getContext('2d');
 
 // Graph title
 const graphTitle = document.createElement('div');
-graphTitle.textContent = 'Impact Pressure vs Height';
-graphTitle.style.textAlign = 'center';
-graphTitle.style.fontWeight = 'bold';
-graphTitle.style.fontSize = '16px';
+graphTitle.textContent = 'IMPACT PRESSURE VS HEIGHT';
+graphTitle.style.textAlign = 'left';
+graphTitle.style.fontWeight = '700';
+graphTitle.style.fontSize = '12px';
+graphTitle.style.letterSpacing = '0.1em';
+graphTitle.style.color = '#38bdf8';
 graphTitle.style.marginBottom = '10px';
 graphPanel.insertBefore(graphTitle, canvas);
 
@@ -370,17 +746,15 @@ function updateGraph() {
   const pressureRange = maxPressure - minPressure || 1;
 
   // Draw grid lines
-  ctx.strokeStyle = '#444';
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
   ctx.lineWidth = 1;
   for (let i = 0; i <= 10; i++) {
-    // Vertical lines (Pressure)
     const x = (canvas.width / 10) * i;
     ctx.beginPath();
     ctx.moveTo(x, 0);
     ctx.lineTo(x, canvas.height);
     ctx.stroke();
 
-    // Horizontal lines (Height)
     const y = (canvas.height / 10) * i;
     ctx.beginPath();
     ctx.moveTo(0, y);
@@ -388,23 +762,24 @@ function updateGraph() {
     ctx.stroke();
   }
 
-  ctx.fillStyle = '#fff';
-  ctx.font = '12px monospace';
-  ctx.fillText('Time →', canvas.width / 2 - 20, canvas.height - 10);
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '11px ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('Time →', canvas.width / 2, canvas.height - 8);
   ctx.save();
-  ctx.translate(15, canvas.height / 2);
+  ctx.translate(14, canvas.height / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.fillText('Impact Pressure (Pa)', 0, 0);
   ctx.restore();
+  ctx.textAlign = 'left';
 
-  ctx.strokeStyle = '#00ff00';
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2.25;
   ctx.beginPath();
 
   for (let i = 0; i < graphData.length; i++) {
     const x = (i / (graphData.length - 1)) * canvas.width;
     const y = canvas.height - ((graphData[i].pressure - minPressure) / pressureRange) * canvas.height;
-
 
     if (i === 0) {
       ctx.moveTo(x, y);
@@ -419,18 +794,16 @@ function updateGraph() {
     const x = ((graphData.length - 1) / (graphData.length - 1)) * canvas.width;
     const y = canvas.height - ((lastPoint.pressure - minPressure) / pressureRange) * canvas.height;
 
-
-
-    ctx.fillStyle = '#ff0000';
+    ctx.fillStyle = '#fb923c';
     ctx.beginPath();
-    ctx.arc(x, y, 4, 0, 2 * Math.PI);
+    ctx.arc(x, y, 4.5, 0, 2 * Math.PI);
     ctx.fill();
   }
 
-  ctx.fillStyle = '#fff';
-  ctx.font = '14px monospace';
-  ctx.fillText(`H: ${chamberVariables.height.toFixed(1)}m`, canvas.width - 120, 20);
-  ctx.fillText(`P: ${chamberVariables.chamberB}Pa`, canvas.width - 120, 40);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '12px ui-monospace, monospace';
+  ctx.fillText(`H: ${chamberVariables.height.toFixed(1)} m`, canvas.width - 115, 20);
+  ctx.fillText(`P: ${chamberVariables.chamberB} kPa`, canvas.width - 115, 38);
 }
 
 
@@ -438,16 +811,11 @@ const chamberPanel = document.createElement('div');
 chamberPanel.style.position = 'fixed';
 chamberPanel.style.left = '20px';
 chamberPanel.style.bottom = '20px';
-chamberPanel.style.height = 'auto';
-chamberPanel.style.width = '320px';
-chamberPanel.style.background = '#111';
-chamberPanel.style.border = '2px solid #555';
-chamberPanel.style.borderRadius = '10px';
-chamberPanel.style.padding = '10px';
-chamberPanel.style.color = '#fff';
-chamberPanel.style.fontFamily = 'monospace';
-chamberPanel.style.fontSize = '18px';
-chamberPanel.style.lineHeight = '1.6';
+chamberPanel.style.width = '310px';
+chamberPanel.style.padding = '16px 18px';
+chamberPanel.style.fontSize = '13px';
+chamberPanel.style.lineHeight = '1.65';
+Object.assign(chamberPanel.style, hudGlassStyle);
 document.body.appendChild(chamberPanel);
 
 function updateChamberPanel() {
@@ -457,18 +825,18 @@ function updateChamberPanel() {
   const flightPhase = getFlightPhase(chamberVariables.height, chamberVariables.velocity);
 
   chamberPanel.innerHTML = `
-    <strong style="font-size: 20px; display: block; margin-bottom: 10px;">Simulation Panel</strong>
-    <div>Flight Phase: <strong style="color: #00ff00;">${flightPhase}</strong></div>
-    <div>Height: <strong>${chamberVariables.height.toFixed(1)} m</strong></div>
-    <div>Velocity: <strong>${chamberVariables.velocity.toFixed(1)} m/s</strong></div>
-    <div>Chamber A: <strong>${chamberVariables.chamberA} kPa</strong></div>
-    <div>Chamber B: <strong>${chamberVariables.chamberB} kPa</strong></div>
-    <div>Chamber C: <strong>${chamberVariables.chamberC} kPa</strong></div>
-    <div>Chamber D: <strong>${chamberVariables.chamberD} kPa</strong></div>
-    <div>Mass Air Flow: <strong>${chamberVariables.massAirFlow.toFixed(3)} kg/s</strong></div>
-    <div>Fuel Flow Rate: <strong>${chamberVariables.fuelFlowRate.toFixed(3)} kg/s</strong></div>
-    <div>Elapsed Time: <strong>${timeString}</strong></div>
-    <div>Total Fuel: <strong>${chamberVariables.totalFuelConsumed.toFixed(4)} kg</strong></div>
+    <div style="font-size: 12px; font-weight: 700; letter-spacing: 0.1em; color: #38bdf8; margin-bottom: 10px; text-transform: uppercase;">Simulation Telemetry</div>
+    <div style="display:flex; justify-content:space-between;"><span>Flight Phase</span><strong style="color: #34d399;">${flightPhase}</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Height</span><strong>${chamberVariables.height.toFixed(1)} m</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Velocity</span><strong>${chamberVariables.velocity.toFixed(1)} m/s</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Chamber A</span><strong>${chamberVariables.chamberA} kPa</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Chamber B</span><strong>${chamberVariables.chamberB} kPa</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Chamber C</span><strong>${chamberVariables.chamberC} kPa</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Chamber D</span><strong>${chamberVariables.chamberD} kPa</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Mass Air Flow</span><strong style="color:#2dd4bf;">${chamberVariables.massAirFlow.toFixed(3)} kg/s</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Fuel Flow Rate</span><strong style="color:#fb923c;">${chamberVariables.fuelFlowRate.toFixed(3)} kg/s</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Elapsed Time</span><strong>${timeString}</strong></div>
+    <div style="display:flex; justify-content:space-between;"><span>Total Fuel</span><strong>${chamberVariables.totalFuelConsumed.toFixed(4)} kg</strong></div>
   `;
 }
 
@@ -477,6 +845,13 @@ updateChamberPanel();
 engineButton.addEventListener('click', () => {
   engineOn = !engineOn;
   engineButton.textContent = engineOn ? 'Engine ON' : 'Engine OFF';
+  engineButton.style.background = engineOn
+    ? 'linear-gradient(135deg, #10b981, #059669)'
+    : '#1e293b';
+  engineButton.style.color = engineOn ? '#042f2e' : '#e2e8f0';
+  engineButton.style.borderColor = engineOn
+    ? 'rgba(52, 211, 153, 0.6)'
+    : 'rgba(148, 163, 184, 0.28)';
 
   if (engineOn) {
     targetThrottleValue = 10;
@@ -658,7 +1033,14 @@ function updateThrottle(percent) {
   }
 }
 
+let prevAnimTime = 0;
+let mainFlowClock = 0;
+let mixtureFlowClock = 0;
+let inletFlowClock = 0;
+
 function animate(time) {
+  const dt = prevAnimTime > 0 ? Math.min(0.05, (time - prevAnimTime) * 0.001) : 0.016;
+  prevAnimTime = time;
   currentTime = time * 0.001;
 
   if (engineOn && startTime !== null) {
@@ -698,19 +1080,20 @@ function animate(time) {
   updateThrottle(throttleValue);
   updateMixture(mixtureValue);
 
-  const baseSpeed = engineOn ? (0.2 + (throttleValue / 100) * 2.8) : 0;
+  const baseSpeed = engineOn ? (0.4 + (throttleValue / 100) * 2.6) : 0;
   const mixtureBoost = engineOn ? ((mixtureValue / 100) * 2.0) : 0;
+  mainFlowClock += dt * baseSpeed;
+  mixtureFlowClock += dt * (baseSpeed + mixtureBoost);
+  inletFlowClock += dt * (engineOn ? 1.0 : 0.0);
 
-  if (outletPipeMesh) outletPipeMesh.material.uniforms.time.value = currentTime * baseSpeed;
-  if (pipe1Mesh) pipe1Mesh.material.uniforms.time.value = currentTime * baseSpeed;
-  if (pipe1Mesh_1) pipe1Mesh_1.material.uniforms.time.value = currentTime * baseSpeed;
-  if (pipe3Mesh) pipe3Mesh.material.uniforms.time.value = currentTime * (baseSpeed + mixtureBoost);
-  if (pipe3Mesh_1) pipe3Mesh_1.material.uniforms.time.value = currentTime * (baseSpeed + mixtureBoost);
-  if (inletMesh) {
-    inletMesh.material.uniforms.time.value = engineOn ? currentTime : 0;
-  }
-  if (pipe2Mesh) pipe2Mesh.material.uniforms.time.value = currentTime * baseSpeed;
-  if (pipe4Mesh) pipe4Mesh.material.uniforms.time.value = currentTime * baseSpeed;
+  if (outletPipeMesh) outletPipeMesh.material.uniforms.time.value = mainFlowClock;
+  if (pipe1Mesh) pipe1Mesh.material.uniforms.time.value = mainFlowClock;
+  if (pipe1Mesh_1) pipe1Mesh_1.material.uniforms.time.value = mainFlowClock;
+  if (pipe3Mesh) pipe3Mesh.material.uniforms.time.value = mixtureFlowClock;
+  if (pipe3Mesh_1) pipe3Mesh_1.material.uniforms.time.value = mixtureFlowClock;
+  if (inletMesh) inletMesh.material.uniforms.time.value = inletFlowClock;
+  if (pipe2Mesh) pipe2Mesh.material.uniforms.time.value = mainFlowClock;
+  if (pipe4Mesh) pipe4Mesh.material.uniforms.time.value = mainFlowClock;
 
   requestAnimationFrame(animate);
   controls.update();
